@@ -1,5 +1,5 @@
 {{- if index .Values "karpenter" "enabled" }}
-{{- if eq (index .Values "karpenter" "targetRevision") "1.0.8" }}
+{{- if semverCompare ">=1.0.8" .Values.karpenter.targetRevision }}
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
@@ -22,17 +22,25 @@ spec:
       ref: values
       {{- else }}
         values: |
+          podAnnotations:
+            prometheus.io/scrape: "true"
+            prometheus.io/port: "8080"
+            prometheus.io/path: "/metrics"
+            prometheus.io/scheme: "http"
           dnsPolicy: Default
           webhook:
-            enabled: falsex
+            enabled: false
           serviceAccount:
             name: karpenter
             create: true
             annotations:
-              eks.amazonaws.com/role-arn: "arn:aws:iam::{{ .Values.accountNumber }}:role/gen3_service/karpenter-controller-role-{{ .Values.eksClusterName | default .Values.cluster }}"
+              eks.amazonaws.com/role-arn: "arn:aws:iam::{{ .Values.accountNumber }}:role/{{ .Values.eksClusterName | default .Values.cluster }}-karpenter-sa"
           settings:
             clusterName: {{ .Values.eksClusterName | default .Values.cluster }}
             clusterEndpoint: {{ .Values.eksClusterEndpoint }}
+            {{- if .Values.karpenter.interruptionQueue }}
+            interruptionQueue: {{ .Values.karpenter.interruptionQueue }}
+            {{- end }}
           controller:
             env:
               - name: AWS_REGION
@@ -75,6 +83,11 @@ spec:
       ref: values
       {{- else }}
         values: |
+          podAnnotations:
+            prometheus.io/scrape: "true"
+            prometheus.io/port: "8000"
+            prometheus.io/path: "/metrics"
+            prometheus.io/scheme: "http"
           serviceAccount:
             name: karpenter
             create: true

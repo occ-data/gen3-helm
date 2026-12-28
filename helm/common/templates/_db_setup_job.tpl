@@ -14,6 +14,11 @@ rules:
 - apiGroups: [""]
   resources: ["secrets"]
   verbs: ["*"]
+{{- if and $.Values.global.externalSecrets.deploy (or $.Values.global.externalSecrets.pushSecret $.Values.externalSecrets.pushSecret) }}
+- apiGroups: ["external-secrets.io"]
+  resources: ["pushsecrets"]
+  verbs: ["get", "list", "create", "patch", "update", "delete"]
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -37,6 +42,10 @@ kind: Job
 metadata:
   name: {{ .Chart.Name }}-dbcreate
 spec:
+  {{- /* Completed Jobs clean themselves up rather than accumulating. Note this does not make the
+         Job re-runnable: the name is fixed, so a changed spec still collides with the existing
+         object until it is deleted. */}}
+  ttlSecondsAfterFinished: 3600
   template:
     metadata:
       labels:
@@ -44,11 +53,17 @@ spec:
         app: gen3job
     spec:
       serviceAccountName: {{ .Chart.Name }}-dbcreate-sa
+      {{- if $.Values.podSecurityContext }}
+      securityContext:
+      {{- range $k, $v := $.Values.podSecurityContext }}
+        {{ $k }}: {{ $v  }}
+      {{- end }}
+      {{- end }}
       restartPolicy: Never
       containers:
       - name: db-setup
         # TODO: READ THIS IMAGE FROM GLOBAL VALUES?
-        image: quay.io/cdis/awshelper:master
+        image: '{{ .Values.global.awshelper_container_image | default "quay.io/cdis/amazonlinux-psql:hardened" }}'
         imagePullPolicy: Always
         command: ["/bin/bash", "-c"]
         env:
@@ -125,13 +140,13 @@ spec:
             #!/bin/bash
             set -e
 
-            source "${GEN3_HOME}/gen3/lib/utils.sh"
-            gen3_load "gen3/gen3setup"
+            # source "${GEN3_HOME}/gen3/lib/utils.sh"
+            # gen3_load "gen3/gen3setup"
 
             echo "PGHOST=$PGHOST"
             echo "PGPORT=$PGPORT"
             echo "PGUSER=$PGUSER"
-            
+
             echo "SERVICE_PGDB=$SERVICE_PGDB"
             echo "SERVICE_PGUSER=$SERVICE_PGUSER"
 
@@ -142,35 +157,83 @@ spec:
             done
             >&2 echo "Postgres is up - executing command"
 
-
             if psql -lqt | cut -d \| -f 1 | grep -qw $SERVICE_PGDB; then
-              gen3_log_info "Database exists"
+              # gen3_log_info "Database exists"
+              echo "Database exists"
               PGPASSWORD=$SERVICE_PGPASS psql -d $SERVICE_PGDB -h $PGHOST -p $PGPORT -U $SERVICE_PGUSER -c "\conninfo"
-
-              # Update secret to signal that db is ready, and services can start
               kubectl patch secret/{{ .Chart.Name }}-dbcreds -p '{"data":{"dbcreated":"dHJ1ZQo="}}'
             else
-              echo "database does not exist"
-              psql -tc "SELECT 1 FROM pg_database WHERE datname = '$SERVICE_PGDB'" | grep -q 1 || psql -c "CREATE DATABASE \"$SERVICE_PGDB\";"
-              gen3_log_info psql -tc "SELECT 1 FROM pg_user WHERE usename = '$SERVICE_PGUSER'" | grep -q 1 || psql -c "CREATE USER \"$SERVICE_PGUSER\" WITH PASSWORD '$SERVICE_PGPASS';"
-              psql -tc "SELECT 1 FROM pg_user WHERE usename = '$SERVICE_PGUSER'" | grep -q 1 || psql -c "CREATE USER \"$SERVICE_PGUSER\" WITH PASSWORD '$SERVICE_PGPASS';"
-              psql -c "GRANT ALL ON DATABASE \"$SERVICE_PGDB\" TO \"$SERVICE_PGUSER\" WITH GRANT OPTION;"
-              psql -d $SERVICE_PGDB -c "CREATE EXTENSION ltree; ALTER ROLE \"$SERVICE_PGUSER\" WITH LOGIN"
-              PGPASSWORD=$SERVICE_PGPASS psql -d $SERVICE_PGDB -h $PGHOST -p $PGPORT -U $SERVICE_PGUSER -c "\conninfo"
+              echo "Database does not exist — creating..."
+              psql -tc "SELECT 1 FROM pg_database WHERE datname = '$SERVICE_PGDB'" | grep -q 1 || \
+                psql -c "CREATE DATABASE \"$SERVICE_PGDB\";"
+              psql -tc "SELECT 1 FROM pg_user WHERE usename = '$SERVICE_PGUSER'" | grep -q 1 || \
+                psql -c "CREATE USER \"$SERVICE_PGUSER\" WITH PASSWORD '$SERVICE_PGPASS';"
 
-              # Update secret to signal that db has been created, and services can start
+              echo "Granting privileges to $SERVICE_PGUSER..."
+              psql -c "GRANT ALL PRIVILEGES ON DATABASE \"$SERVICE_PGDB\" TO \"$SERVICE_PGUSER\";"
+              psql -d $SERVICE_PGDB -c "ALTER SCHEMA public OWNER TO \"$SERVICE_PGUSER\";"
+              psql -d $SERVICE_PGDB -c "GRANT ALL ON SCHEMA public TO \"$SERVICE_PGUSER\";"
+              psql -d $SERVICE_PGDB -c "GRANT ALL ON ALL TABLES IN SCHEMA public TO \"$SERVICE_PGUSER\";"
+              psql -d $SERVICE_PGDB -c "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO \"$SERVICE_PGUSER\";"
+              psql -d $SERVICE_PGDB -c "ALTER ROLE \"$SERVICE_PGUSER\" WITH LOGIN;"
+
+              echo "Creating ltree extension..."
+              psql -d $SERVICE_PGDB -c "CREATE EXTENSION IF NOT EXISTS ltree;"
+
+              echo "Creating pgvector extension..."
+              psql -d $SERVICE_PGDB -c "CREATE EXTENSION IF NOT EXISTS vector;"
+
+              PGPASSWORD=$SERVICE_PGPASS psql -d $SERVICE_PGDB -h $PGHOST -p $PGPORT -U $SERVICE_PGUSER -c "\conninfo"
               kubectl patch secret/{{ .Chart.Name }}-dbcreds -p '{"data":{"dbcreated":"dHJ1ZQo="}}'
             fi
-{{- end}}
+{{- if and $.Values.global.externalSecrets.deploy (or $.Values.global.externalSecrets.pushSecret $.Values.externalSecrets.pushSecret) }}
+
+            # Create the PushSecret from within this job (instead of having helm create it as part of
+            # the release) and wait until the remote secret is populated. This avoids the race condition
+            # where the job completes before helm/external-secrets has created and processed the
+            # PushSecret, leaving consumers with an unpopulated remote secret.
+            echo "Waiting for bootstrap secret {{ $.Chart.Name }}-dbcreds-bootstrap ..."
+            for i in $(seq 1 60); do
+              kubectl -n {{ $.Release.Namespace }} get secret {{ $.Chart.Name }}-dbcreds-bootstrap >/dev/null 2>&1 && break
+              sleep 5
+            done
+            kubectl -n {{ $.Release.Namespace }} get secret {{ $.Chart.Name }}-dbcreds-bootstrap
+
+            # PGHOST is sourced from the Aurora master secret when
+            # global.postgres.externalSecret is configured. Copy that resolved value into the
+            # bootstrap secret immediately before creating the PushSecret so the hostname does
+            # not need to be duplicated in Helm values or rendered into the bootstrap manifest.
+            if [ -z "$PGHOST" ]; then
+              echo "ERROR: PGHOST is empty; cannot populate {{ $.Chart.Name }}-dbcreds-bootstrap"
+              exit 1
+            fi
+            BOOTSTRAP_PGHOST_B64="$(printf '%s' "$PGHOST" | base64 | tr -d '\n')"
+            kubectl -n {{ $.Release.Namespace }} patch secret {{ $.Chart.Name }}-dbcreds-bootstrap \
+              --type merge \
+              -p "{\"data\":{\"host\":\"${BOOTSTRAP_PGHOST_B64}\"}}"
+
+            echo "Creating PushSecret {{ $.Chart.Name }}-dbcreds ..."
+            # kubectl apply is idempotent: on subsequent runs the existing PushSecret is kept as-is
+            # (updatePolicy is IfNotExists, so the remote secret is never overwritten).
+            echo '{{ include "common.db-push-secret" . | b64enc }}' | base64 --decode | kubectl -n {{ $.Release.Namespace }} apply -f -
+            echo "Waiting for PushSecret to sync to the remote secret store ..."
+            kubectl -n {{ $.Release.Namespace }} wait --for=condition=Ready pushsecret/{{ .Chart.Name }}-dbcreds --timeout=300s
+            echo "PushSecret is Ready - remote secret has been populated"
+{{- end }}
+{{- if (include "common.db_app_user.settings" . | fromYaml).enabled }}
+
+            {{- include "common.db_app_user.setup" . | nindent 12 }}
+{{- end }}
+{{- end }}
 {{- end }}
 
 
-{{/* 
-Create k8s secrets for connecting to postgres 
+{{/*
+Create k8s secrets for connecting to postgres
 */}}
 # DB Secrets
 {{- define "common.db-secret" -}}
-{{- if or (not .Values.global.externalSecrets.deploy) (and .Values.global.externalSecrets.deploy .Values.global.externalSecrets.dbCreate) }}
+{{- if or (not .Values.global.externalSecrets.deploy) (and .Values.global.externalSecrets.deploy .Values.global.externalSecrets.createLocalK8sSecret) }}
 apiVersion: v1
 kind: Secret
 metadata:
@@ -181,9 +244,64 @@ data:
   port: {{ $.Values.postgres.port | b64enc | quote }}
   password: {{ include "gen3.service-postgres" (dict "key" "password" "service" $.Chart.Name "context" $) | b64enc | quote }}
   {{- if $.Values.global.dev }}
-  host: {{ (printf "%s-%s" $.Release.Name "postgresql" ) | b64enc | quote }}
+  host: {{ (printf "%s-%s.%s" $.Release.Name "postgresql" $.Release.Namespace ) | b64enc | quote }}
   {{- else }}
   host: {{ ( $.Values.postgres.host | default ( $.Values.global.postgres.master.host)) | b64enc | quote }}
   {{- end }}
 {{- end }}
 {{- end }}
+
+{{/*
+  Bootstrap Secret for PushSecret to populate External Secret
+*/}}
+{{- define "common.secret.db.bootstrap" -}}
+{{- if and $.Values.global.externalSecrets.deploy (or $.Values.global.externalSecrets.pushSecret .Values.externalSecrets.pushSecret) }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $.Chart.Name }}-dbcreds-bootstrap
+  labels:
+    app.kubernetes.io/name: {{ $.Chart.Name }}
+type: Opaque
+data:
+  database: {{ ( $.Values.postgres.database | default (printf "%s_%s" $.Chart.Name $.Release.Name)  ) | b64enc | quote}}
+  username: {{ ( $.Values.postgres.username | default (printf "%s_%s" $.Chart.Name $.Release.Name)  ) | b64enc | quote}}
+  port: {{ $.Values.postgres.port | b64enc | quote }}
+  password: {{ include "gen3.service-postgres" (dict "key" "password" "service" $.Chart.Name "context" $) | b64enc | quote }}
+  dbcreated: {{ "true" | b64enc | quote }}
+{{- end }}
+{{- end -}}
+
+
+{{/*
+  PushSecret manifest for the dbcreds bootstrap secret.
+  NOTE: this is no longer rendered as a standalone helm resource. It is applied by the
+  {{ .Chart.Name }}-dbcreate job (see common.db_setup_job) so that the job only completes
+  after the remote secret has been populated.
+*/}}
+{{- define "common.db-push-secret" -}}
+{{- if and $.Values.global.externalSecrets.deploy (or $.Values.global.externalSecrets.pushSecret .Values.externalSecrets.pushSecret) }}
+apiVersion: external-secrets.io/v1alpha1
+kind: PushSecret
+metadata:
+  name: {{ $.Chart.Name }}-dbcreds
+spec:
+  updatePolicy: IfNotExists
+  refreshInterval: 2m
+  secretStoreRefs:
+    {{- if ne .Values.global.externalSecrets.clusterSecretStoreRef "" }}
+    - name: {{ .Values.global.externalSecrets.clusterSecretStoreRef }}
+      kind: ClusterSecretStore
+    {{- else }}
+    - name: {{include "common.SecretStore" .}}
+      kind: SecretStore
+    {{- end }}
+  selector:
+    secret:
+      name: {{ $.Chart.Name }}-dbcreds-bootstrap
+  data:
+    - match:
+        remoteRef:
+          remoteKey: {{ include "common.externalSecret.dbcreds.name" . }}
+{{- end }}
+{{- end -}}

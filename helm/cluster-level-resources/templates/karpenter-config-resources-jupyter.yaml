@@ -1,5 +1,5 @@
 {{ if and (index .Values "karpenter-crds" "enabled") (index .Values "karpenter-crds" "jupyter" "enabled") }}
-{{- if eq .Values.karpenter.targetRevision "1.0.8" }}
+{{- if semverCompare ">=1.0.8" .Values.karpenter.targetRevision }}
 apiVersion: karpenter.k8s.aws/v1
 {{- else }}
 apiVersion: karpenter.k8s.aws/v1beta1
@@ -8,17 +8,29 @@ kind: EC2NodeClass
 metadata:
   name: jupyter
 spec:
+  {{- if semverCompare ">=1.33" .Capabilities.KubeVersion.Version }}
+  amiFamily: AL2023
+  {{- else }}
   amiFamily: AL2
+  {{- end }}
   amiSelectorTerms:
+  {{- if not (index .Values "karpenter-crds" "useAlias") }}
   - name: {{ index .Values "karpenter-crds" "amiSelectorName" }}
-    owner: "143731057154"
+    owner: {{ index .Values "karpenter-crds" "amiOwner" | quote }}
+  {{- else }}
+  - alias: {{ index .Values "karpenter-crds" "alias" | quote }}
+  {{- end }}
   blockDeviceMappings:
   - deviceName: /dev/xvda
     ebs:
       deleteOnTermination: true
       encrypted: true
-      volumeSize: 50Gi
+      volumeSize: {{ index .Values "karpenter-crds" "jupyter" "volumeSize" }}
       volumeType: gp3
+{{ if and (semverCompare ">=1.33" .Capabilities.KubeVersion.Version) (index .Values "karpenter-crds" "jupyter" "fastImagePull" "enabled") }}
+      iops: {{ index .Values "karpenter-crds" "jupyter" "fastImagePull" "iops" }}
+      throughput: {{ index .Values "karpenter-crds" "jupyter" "fastImagePull" "throughput" }}
+{{ end }}
   metadataOptions:
     httpEndpoint: enabled
     httpProtocolIPv6: disabled
@@ -48,15 +60,26 @@ spec:
     Content-Type: text/x-shellscript; charset="us-ascii"
 
     #!/bin/bash -x
-    instanceId=$(curl -s http://169.254.169.254/latest/dynamic/instance-identity/document | jq -r .instanceId)
-    curl https://raw.githubusercontent.com/uc-cdis/cloud-automation/master/files/authorized_keys/ops_team >> /home/ec2-user/.ssh/authorized_keys
     echo "$(jq '.registryPullQPS=0' /etc/kubernetes/kubelet/kubelet-config.json)" > /etc/kubernetes/kubelet/kubelet-config.json
-    sysctl -w fs.inotify.max_user_watches=12000
+    curl https://raw.githubusercontent.com/uc-cdis/cloud-automation/master/files/authorized_keys/ops_team >> /home/ec2-user/.ssh/authorized_keys &
+    sysctl -w fs.inotify.max_user_watches=12000 &
+    systemctl stop firewalld
+    systemctl disable firewalld
+{{ if and (semverCompare ">=1.33" .Capabilities.KubeVersion.Version) (index .Values "karpenter-crds" "jupyter" "fastImagePull" "enabled") }}
 
-    sudo yum update -y
+    --BOUNDARY
+    Content-Type: application/node.eks.aws
+
+    ---
+    apiVersion: node.eks.aws/v1alpha1
+    kind: NodeConfig
+    spec:
+      featureGates:
+        FastImagePull: true
+{{ end }}
 
     --BOUNDARY--
-{{- if eq .Values.karpenter.targetRevision "1.0.8" }}
+{{- if semverCompare ">=1.0.8" .Values.karpenter.targetRevision }}
   kubelet:
     evictionHard:
       memory.available: 5%
@@ -64,13 +87,9 @@ spec:
       memory.available: 10%
     evictionSoftGracePeriod:
       memory.available: 5m
-    kubeReserved:
-      cpu: 480m
-      ephemeral-storage: 3Gi
-      memory: 1632Mi
 {{- end }}
 ---
-{{- if eq .Values.karpenter.targetRevision "1.0.8" }}
+{{- if semverCompare ">=1.0.8" .Values.karpenter.targetRevision }}
 apiVersion: karpenter.sh/v1
 kind: NodePool
 metadata:
@@ -92,27 +111,11 @@ spec:
       expireAfter: 168h
       terminationGracePeriod: 48h
       requirements:
-        - key: karpenter.sh/capacity-type
-          operator: In
-          values:
-            - on-demand
-        - key: kubernetes.io/arch
-          operator: In
-          values:
-            - amd64
-        - key: karpenter.k8s.aws/instance-category
-          operator: In
-          values:
-            - c
-            - m
-            - r
-            - t
+      {{ toYaml (index .Values "karpenter-crds" "jupyter" "requirements") | nindent 6 }}
 
   disruption:
-    {{ if eq (index .Values "karpenter-crds" "default" "consolidationPolicy" ) "WhenEmpty" }}
-    consolidateAfter: {{ index .Values "karpenter-crds" "default" "consolidateAfter" }}
-    {{ end }}
-    consolidationPolicy: {{ index .Values "karpenter-crds" "default" "consolidationPolicy" }}
+    consolidateAfter: {{ index .Values "karpenter-crds" "jupyter" "consolidateAfter" }}
+    consolidationPolicy: {{ index .Values "karpenter-crds" "jupyter" "consolidationPolicy" }}
     budgets:
     - nodes: 10%
 
@@ -146,30 +149,12 @@ spec:
           memory.available: 10%
         evictionSoftGracePeriod:
           memory.available: 5m
-        kubeReserved:
-          cpu: 480m
-          ephemeral-storage: 3Gi
-          memory: 1632Mi
       nodeClassRef:
         apiVersion: karpenter.k8s.aws/v1beta1
         kind: EC2NodeClass
         name: jupyter
       requirements:
-      - key: karpenter.sh/capacity-type
-        operator: In
-        values:
-        - on-demand
-      - key: kubernetes.io/arch
-        operator: In
-        values:
-        - amd64
-      - key: karpenter.k8s.aws/instance-category
-        operator: In
-        values:
-        - c
-        - m
-        - r
-        - t
+      {{ toYaml (index .Values "karpenter-crds" "jupyter" "requirements") | nindent 6 }}
       taints:
       - effect: NoSchedule
         key: role
